@@ -49,6 +49,7 @@ async function resolvePaperclipSkillsDir(): Promise<string | null> {
  */
 async function buildSkillsDir(): Promise<string> {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-skills-"));
+  await fs.chmod(tmp, 0o755);
   const target = path.join(tmp, ".claude", "skills");
   await fs.mkdir(target, { recursive: true });
   const skillsDir = await resolvePaperclipSkillsDir();
