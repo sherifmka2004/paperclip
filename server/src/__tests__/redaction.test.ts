@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { REDACTED_EVENT_VALUE, redactEventPayload, sanitizeRecord } from "../redaction.js";
+import { REDACTED_EVENT_VALUE, redactEventPayload, redactSensitiveText, sanitizeRecord } from "../redaction.js";
 
 describe("redaction", () => {
   it("redacts sensitive keys and nested secret values", () => {
@@ -45,15 +45,34 @@ describe("redaction", () => {
   });
 
   it("redacts jwt-looking values even when key name is not sensitive", () => {
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
     const input = {
-      session: "aaa.bbb.ccc",
+      session: jwt,
+      opaque: "aaa.bbb.ccc",
       normal: "plain",
     };
 
     const result = sanitizeRecord(input);
 
     expect(result.session).toBe(REDACTED_EVENT_VALUE);
+    expect(result.opaque).toBe(REDACTED_EVENT_VALUE);
     expect(result.normal).toBe("plain");
+  });
+
+  it("preserves Paperclip protocol schema identifiers", () => {
+    expect(sanitizeRecord({
+      schema: "paperclip.question_set.v1",
+      nested: {
+        schema: "paperclip.question_response.v1",
+        runtimeSchema: "paperclip.runtime_request.v2",
+      },
+    })).toEqual({
+      schema: "paperclip.question_set.v1",
+      nested: {
+        schema: "paperclip.question_response.v1",
+        runtimeSchema: "paperclip.runtime_request.v2",
+      },
+    });
   });
 
   it("redacts payload objects while preserving null", () => {
@@ -62,5 +81,128 @@ describe("redaction", () => {
       password: REDACTED_EVENT_VALUE,
       safe: "value",
     });
+  });
+
+  it("preserves authorization decision reasons in audit payloads", () => {
+    expect(redactEventPayload({
+      authorizationReason: "allow_scoped_agent_write",
+      authorization: "Bearer secret",
+      surface: "issue.comment.create",
+    })).toEqual({
+      authorizationReason: "allow_scoped_agent_write",
+      authorization: REDACTED_EVENT_VALUE,
+      surface: "issue.comment.create",
+    });
+  });
+
+  /**
+   * A removal receipt (PAP-17119) has to show what it revoked, so a fixed set of
+   * count keys is exempt from the secret-key guard — but only while the value is
+   * a number. The second half of this test is the point: the same key carrying
+   * anything else is still blanked, so the exemption cannot be used to smuggle
+   * material out under a familiar name.
+   */
+  it("keeps numeric removal-receipt counts but still redacts non-numeric values on the same keys", () => {
+    expect(sanitizeRecord({
+      secretsRevoked: 2,
+      secretsRetainedShared: 0,
+      credentialRefsCleared: 3,
+      secretBindingsRemoved: 3,
+      tokenIssuanceHashesCleared: 1,
+      gatewayTokensRevoked: 0,
+      appProfile: "deleted",
+    })).toEqual({
+      secretsRevoked: 2,
+      secretsRetainedShared: 0,
+      credentialRefsCleared: 3,
+      secretBindingsRemoved: 3,
+      tokenIssuanceHashesCleared: 1,
+      gatewayTokensRevoked: 0,
+      appProfile: "deleted",
+    });
+
+    expect(sanitizeRecord({
+      secretsRevoked: "pasted-api-key-value",
+      secretBindingsRemoved: { name: "tool_app.abc.headers_authorization" },
+      tokenIssuanceHashesCleared: Number.NaN,
+      gatewayTokensRevoked: ["pcgw_live_token"],
+    })).toEqual({
+      secretsRevoked: REDACTED_EVENT_VALUE,
+      secretBindingsRemoved: REDACTED_EVENT_VALUE,
+      tokenIssuanceHashesCleared: REDACTED_EVENT_VALUE,
+      gatewayTokensRevoked: REDACTED_EVENT_VALUE,
+    });
+  });
+
+  it("redacts common secret shapes from unstructured text", () => {
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    const githubToken = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+    const input = [
+      "Authorization: Bearer live-bearer-token-value",
+      `payload {"apiKey":"json-secret-value"}`,
+      `paperclip {"PAPERCLIP_API_KEY":"paperclip-json-secret"}`,
+      `escaped {\\"apiKey\\":\\"escaped-json-secret\\"}`,
+      `export PAPERCLIP_API_KEY='paperclip-shell-secret'`,
+      `GITHUB_TOKEN=${githubToken}`,
+      `session=${jwt}`,
+    ].join("\n");
+
+    const result = redactSensitiveText(input);
+
+    expect(result).toContain(REDACTED_EVENT_VALUE);
+    expect(result).not.toContain("live-bearer-token-value");
+    expect(result).not.toContain("json-secret-value");
+    expect(result).not.toContain("paperclip-json-secret");
+    expect(result).not.toContain("escaped-json-secret");
+    expect(result).not.toContain("paperclip-shell-secret");
+    expect(result).not.toContain(githubToken);
+    expect(result).not.toContain(jwt);
+  });
+
+  it("redacts inline secrets from command metadata without hiding safe command text", () => {
+    const input = {
+      command: "custom-acp --token ghp_example_secret env OPENAI_API_KEY=sk-live-example custom-acp",
+      commandArgs: ["--safe", "ok", "--token", "ghp_arg_secret", "--api-key=sk-inline-example"],
+      env: {
+        PAPERCLIP_RESOLVED_COMMAND: "env OPENAI_API_KEY=sk-live-example custom-acp --token ghp_example_secret",
+        SAFE_VALUE: "visible",
+      },
+    };
+
+    const result = redactEventPayload(input);
+
+    expect(result?.command).toBe(
+      `custom-acp --token ${REDACTED_EVENT_VALUE} env OPENAI_API_KEY=${REDACTED_EVENT_VALUE} custom-acp`,
+    );
+    expect(result?.commandArgs).toEqual([
+      "--safe",
+      "ok",
+      "--token",
+      REDACTED_EVENT_VALUE,
+      `--api-key=${REDACTED_EVENT_VALUE}`,
+    ]);
+    expect(result?.env).toEqual({
+      PAPERCLIP_RESOLVED_COMMAND:
+        `env OPENAI_API_KEY=${REDACTED_EVENT_VALUE} custom-acp --token ${REDACTED_EVENT_VALUE}`,
+      SAFE_VALUE: "visible",
+    });
+  });
+
+  it("redacts non-string command args after secret flags", () => {
+    const result = redactEventPayload({
+      commandArgs: ["--api-key", { nested: "secret-value" }, "safe-next"],
+    });
+
+    expect(result?.commandArgs).toEqual(["--api-key", REDACTED_EVENT_VALUE, "safe-next"]);
+  });
+
+  it("does not treat bare args payloads as command args", () => {
+    const result = redactEventPayload({
+      args: ["--api-key", "not-a-command-secret"],
+      argv: ["--api-key", "command-secret"],
+    });
+
+    expect(result?.args).toEqual(["--api-key", "not-a-command-secret"]);
+    expect(result?.argv).toEqual(["--api-key", REDACTED_EVENT_VALUE]);
   });
 });
