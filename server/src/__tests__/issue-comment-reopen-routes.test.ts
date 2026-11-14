@@ -2190,6 +2190,29 @@ describe.sequential("issue comment reopen routes", () => {
     expect(mockIssueService.addComment).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["comment", "another bridge key", { originKind: "task_bridge", originId: "88888888-8888-4888-8888-888888888888" }],
+    ["update", "another bridge key", { originKind: "task_bridge", originId: "88888888-8888-4888-8888-888888888888" }],
+    ["update", "a non-bridge origin", { originKind: "manual", originId: "99999999-9999-4999-8999-999999999999" }],
+  ] as const)("rejects task-bridge %s writes without a run header on an issue created by %s", async (kind, _label, origin) => {
+    mockIssueService.getById.mockResolvedValue({ ...makeIssue("todo"), ...origin });
+    const actor = {
+      ...agentActor("44444444-4444-4444-8444-444444444444"),
+      runId: undefined,
+      keyId: "99999999-9999-4999-8999-999999999999",
+      keyScope: { kind: "task_bridge", projectId: "77777777-7777-4777-8777-777777777777" },
+    };
+    const app = await installActor(createApp(), actor);
+    const res = kind === "comment"
+      ? await request(app).post("/api/issues/11111111-1111-4111-8111-111111111111/comments").send({ body: "x" })
+      : await request(app).patch("/api/issues/11111111-1111-4111-8111-111111111111").send({ title: "x" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.details).toEqual({ code: "cross_issue_influence_run_context_required" });
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+  });
+
   it.each(["invalid", "wrong agent", "wrong company"])(
     "rejects comment and PATCH writes with a %s run",
     async () => {

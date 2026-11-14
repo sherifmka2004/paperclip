@@ -1008,6 +1008,53 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  describe("task bridge keys without a heartbeat run", () => {
+    const bridgeKeyId = "99999999-9999-4999-8999-999999999999";
+    const bridgeActor = () => peerActor({
+      runId: undefined,
+      keyId: bridgeKeyId,
+      keyScope: { kind: "task_bridge", projectId: "77777777-7777-4777-8777-777777777777" },
+    });
+    const allowWrites = async (input: { action: string }) => ({
+      allowed: input.action === "issue:comment" || input.action === "issue:mutate" || input.action === "issue:read",
+      action: input.action,
+      reason: "allow_explicit_grant",
+      explanation: "Allowed for bridge-created or assigned issue.",
+    });
+
+    it("may update an issue the same key created", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({
+        status: "backlog", assigneeAgentId: null, originKind: "task_bridge", originId: bridgeKeyId,
+      }));
+      mockAccessService.decide.mockImplementation(allowWrites);
+
+      const res = await request(await createApp(bridgeActor()))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "done" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId, expect.objectContaining({ status: "done" }), expect.anything(), undefined, expect.any(Array),
+      );
+      expect(mockObserveCrossIssueInfluence).not.toHaveBeenCalled();
+    });
+
+    it("may comment on an issue the same key created", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({
+        status: "backlog", assigneeAgentId: null, originKind: "task_bridge", originId: bridgeKeyId,
+      }));
+      mockAccessService.decide.mockImplementation(allowWrites);
+
+      const res = await request(await createApp(bridgeActor()))
+        .post(`/api/issues/${issueId}/comments`)
+        .send({ body: "Recurred in production." });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(mockIssueService.addComment).toHaveBeenCalled();
+      expect(mockObserveCrossIssueInfluence).not.toHaveBeenCalled();
+    });
+  });
+
   it("denies cross-company agents before comment authorization is evaluated", async () => {
     const res = await request(await createApp(peerActor({ companyId: "99999999-9999-4999-8999-999999999999" })))
       .post(`/api/issues/${issueId}/comments`)

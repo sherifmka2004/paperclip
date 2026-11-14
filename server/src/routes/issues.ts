@@ -3018,10 +3018,21 @@ export function issueRoutes(
   async function assertCrossIssueInfluenceWithinRunCap(
     req: Request,
     res: Response,
-    issue: { id: string; identifier?: string | null; companyId: string },
+    issue: {
+      id: string;
+      identifier?: string | null;
+      companyId: string;
+      originKind?: string | null;
+      originId?: string | null;
+    },
     kind: CrossIssueInfluenceKind,
   ) {
     if (req.actor.type !== "agent") return true;
+    // An external task bridge has no heartbeat runs. Its key may still update
+    // and comment on the issues it created itself (the task_bridge write
+    // boundary already confines it to those); every other agent write keeps
+    // the run-attributed cross-issue cap.
+    if (isTaskBridgeOwnIssue(req, issue)) return true;
     if (!req.actor.agentId || !req.actor.runId) throw crossIssueInfluenceRunContextError();
 
     // The counter transaction locks and validates the persisted run before it
@@ -3890,6 +3901,18 @@ export function issueRoutes(
 
   function isTaskBridgeKeyActor(req: Request) {
     return req.actor.type === "agent" && req.actor.source === "agent_key" && req.actor.keyScope?.kind === "task_bridge";
+  }
+
+  function isTaskBridgeOwnIssue(
+    req: Request,
+    issue: { originKind?: string | null; originId?: string | null },
+  ) {
+    return (
+      isTaskBridgeKeyActor(req) &&
+      Boolean(req.actor.keyId) &&
+      issue.originKind === "task_bridge" &&
+      issue.originId === req.actor.keyId
+    );
   }
 
   function isSkillTestScopedActor(req: Request) {
